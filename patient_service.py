@@ -14,8 +14,10 @@ from typing import Any
 
 from audit_service import log_event
 from config import (
+    DOCTOR_AVAILABLE,
     EVENT_AI_FAILED,
     EVENT_AI_SUCCESS,
+    EVENT_DEMO_RESET,
     EVENT_EMERGENCY_REGISTERED,
     EVENT_MARKED_REVIEWED,
     EVENT_PATIENT_DELETED,
@@ -30,10 +32,21 @@ from config import (
     PRIORITY_REVIEWED,
     PRIORITY_URGENT,
     SURGE_THRESHOLD_PER_HOUR,
+    WORKFLOW_COMPLETED,
+    WORKFLOW_EMERGENCY,
+    WORKFLOW_PAUSED,
+    WORKFLOW_REVIEW_REQUIRED,
+    WORKFLOW_UNDER_REVIEW,
+    WORKFLOW_WAITING,
 )
-from database import get_connection, init_db
+from database import get_connection, get_setting, init_db
+from doctor_service import (
+    get_doctor_workload_summary,
+    handle_emergency_doctor_assignment,
+    release_deleted_patient_doctors,
+)
 from gemini_service import analyze_patient_with_gemini
-from triage_engine import evaluate_patient_rules, resolve_effective_priority
+from triage_engine import derive_workflow_status, evaluate_patient_rules, resolve_effective_priority
 from utils.formatting import build_vitals_snapshot, now_iso, safe_json_loads
 from utils.validators import validate_patient_input
 
@@ -58,6 +71,13 @@ def _hydrate_patient(row: Any) -> dict[str, Any]:
     data["needs_reassessment"] = bool(data.get("needs_reassessment"))
     data["is_demo"] = bool(data.get("is_demo"))
     data["is_emergency"] = bool(data.get("is_emergency")) or data.get("current_review_priority") == PRIORITY_EMERGENCY
+    data["review_required"] = bool(data.get("review_required"))
+    data["workflow_status"] = data.get("workflow_status") or derive_workflow_status(
+        data.get("current_review_status", ""),
+        is_emergency=data["is_emergency"],
+        assigned_doctor_id=data.get("assigned_doctor_id"),
+        review_required=data["review_required"],
+    )
     return data
 
 
@@ -120,6 +140,13 @@ def register_patient(
         None, rule_result, is_reassessment=False
     )
 
+    wf_status = derive_workflow_status(
+        effective_status,
+        is_emergency=False,
+        assigned_doctor_id=None,
+        review_required=rule_result["review_required"],
+    )
+
     ai_status = "pending" if run_ai else "skipped"
     with get_connection(db_path) as conn:
         conn.execute(
@@ -133,9 +160,11 @@ def register_patient(
                 priority_rank, staff_override, staff_assigned_priority,
                 override_reason, override_actor, warning_flags_json,
                 missing_info_json, ai_status, needs_reassessment, is_demo,
-                created_at, updated_at, last_reassessment_at
+                is_emergency, review_required, missing_explanation,
+                assigned_doctor_id, workflow_status, queue_position_reason,
+                queue_updated_at, created_at, updated_at, last_reassessment_at
             )
-            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, ?, ?, ?, 0, ?, ?, ?, NULL)
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 0, NULL, NULL, NULL, ?, ?, ?, 0, ?, 0, ?, ?, NULL, ?, ?, ?, ?, ?, NULL)
             """,
             (
                 pid,
@@ -164,6 +193,11 @@ def register_patient(
                 json.dumps(rule_result["missing_information"]),
                 ai_status,
                 1 if is_demo else 0,
+                1 if rule_result["review_required"] else 0,
+                rule_result.get("missing_explanation"),
+                wf_status,
+                rule_result.get("queue_position_reason"),
+                ts,
                 ts,
                 ts,
             ),
@@ -240,6 +274,7 @@ def register_emergency_patient(
     condition: str,
     notes: str | None = None,
     actor: str = "Emergency Intake",
+    auto_allocate: bool = True,
     db_path: Path | str | None = None,
 ) -> dict[str, Any]:
     """Direct emergency registration with absolute top queue priority and NO Gemini dependency."""
@@ -297,13 +332,16 @@ def register_emergency_patient(
                 priority_rank, staff_override, staff_assigned_priority,
                 override_reason, override_actor, warning_flags_json,
                 missing_info_json, ai_status, needs_reassessment, is_demo,
-                is_emergency, created_at, updated_at, last_reassessment_at
+                is_emergency, review_required, missing_explanation,
+                assigned_doctor_id, workflow_status, queue_position_reason,
+                queue_updated_at, created_at, updated_at, last_reassessment_at
             )
             VALUES (?, ?, ?, NULL, ?, ?, NULL, 'Immediate arrival', NULL,
                     NULL, NULL, NULL, NULL, NULL,
                     NULL, NULL, NULL, NULL,
                     ?, ?, ?, ?, 0, NULL, NULL, NULL, ?, ?, 'skipped', 0, 0,
-                    1, ?, ?, NULL)
+                    1, 1, 'Emergency direct intake — vitals to be captured at bedside.',
+                    NULL, ?, 'EMERGENCY direct intake — pinned at absolute top of queue.', ?, ?, ?, NULL)
             """,
             (
                 pid,
@@ -317,6 +355,8 @@ def register_emergency_patient(
                 PRIORITY_RANK[PRIORITY_EMERGENCY],
                 json.dumps(warning_flags),
                 json.dumps(missing_info),
+                WORKFLOW_EMERGENCY,
+                ts,
                 ts,
                 ts,
             ),
@@ -345,7 +385,21 @@ def register_emergency_patient(
         db_path=db_path,
     )
 
-    return {"ok": True, "errors": [], "patient": get_patient(pid, db_path=db_path)}
+    reallocation_result = None
+    if auto_allocate:
+        reallocation_result = handle_emergency_doctor_assignment(
+            emergency_patient_id=pid,
+            actor=actor or "Emergency Intake",
+            auto_reallocate=True,
+            db_path=db_path,
+        )
+
+    return {
+        "ok": True,
+        "errors": [],
+        "patient": get_patient(pid, db_path=db_path),
+        "reallocation": reallocation_result,
+    }
 
 
 def retry_ai_analysis(
@@ -431,6 +485,18 @@ def reassess_patient(
         resolve_effective_priority(existing, rule_result, is_reassessment=True)
     )
 
+    new_wf = derive_workflow_status(
+        effective_status,
+        is_emergency=bool(existing.get("is_emergency")),
+        assigned_doctor_id=existing.get("assigned_doctor_id"),
+        review_required=rule_result["review_required"],
+    )
+    queue_reason = (
+        f"Reassessed ({ts[11:16]}): status updated from {prev_status} to {effective_status}."
+        if effective_status != prev_status
+        else f"Reassessed ({ts[11:16]}): {rule_result.get('queue_position_reason', 'Vitals updated.')}"
+    )
+
     # Preserve vital history
     with get_connection(db_path) as conn:
         conn.execute(
@@ -460,7 +526,9 @@ def reassess_patient(
                 medical_history = ?, existing_conditions = ?, allergies = ?, medications = ?,
                 additional_notes = ?, current_review_priority = ?, current_review_status = ?,
                 priority_rank = ?, warning_flags_json = ?, missing_info_json = ?,
-                needs_reassessment = ?, updated_at = ?, last_reassessment_at = ?
+                needs_reassessment = ?, review_required = ?, missing_explanation = ?,
+                workflow_status = ?, queue_position_reason = ?, queue_updated_at = ?,
+                updated_at = ?, last_reassessment_at = ?
             WHERE patient_id = ?
             """,
             (
@@ -484,6 +552,11 @@ def reassess_patient(
                 json.dumps(combined_flags),
                 json.dumps(rule_result["missing_information"]),
                 1 if needs_reassessment else 0,
+                1 if rule_result["review_required"] else 0,
+                rule_result.get("missing_explanation"),
+                new_wf,
+                queue_reason,
+                ts,
                 ts,
                 ts,
                 patient_id,
@@ -591,8 +664,16 @@ def override_patient_priority(
     new_rank = PRIORITY_RANK.get(new_priority, 4)
     is_em = 1 if new_priority == PRIORITY_EMERGENCY else 0
     ts = now_iso()
+    new_wf = derive_workflow_status(
+        new_priority,
+        is_emergency=bool(is_em),
+        assigned_doctor_id=existing.get("assigned_doctor_id") if new_priority != PRIORITY_REVIEWED else None,
+        review_required=bool(existing.get("review_required")) and new_priority != PRIORITY_REVIEWED,
+    )
 
     with get_connection(db_path) as conn:
+        if new_priority == PRIORITY_REVIEWED:
+            release_deleted_patient_doctors(conn, patient_id, ts)
         conn.execute(
             """
             UPDATE patients
@@ -604,6 +685,10 @@ def override_patient_priority(
                 staff_assigned_priority = ?,
                 override_reason = ?,
                 override_actor = ?,
+                workflow_status = ?,
+                assigned_doctor_id = CASE WHEN ? = 'Reviewed' THEN NULL ELSE assigned_doctor_id END,
+                queue_position_reason = ?,
+                queue_updated_at = ?,
                 needs_reassessment = 0,
                 updated_at = ?
             WHERE patient_id = ?
@@ -616,6 +701,10 @@ def override_patient_priority(
                 new_priority,
                 reason.strip(),
                 actor.strip() or "Staff User",
+                new_wf,
+                new_priority,
+                f"Staff override by {actor.strip() or 'Staff User'}: {prev_priority} → {new_priority} ({reason.strip()}).",
+                ts,
                 ts,
                 patient_id,
             ),
@@ -648,16 +737,37 @@ def mark_patient_reviewed(
     prev_status = existing["current_review_status"]
     ts = now_iso()
     with get_connection(db_path) as conn:
+        release_deleted_patient_doctors(conn, patient_id, ts)
+        conn.execute(
+            """
+            UPDATE doctor_assignments
+            SET status = 'COMPLETED', completed_at = ?
+            WHERE patient_id = ? AND status = 'ACTIVE'
+            """,
+            (ts, patient_id),
+        )
         conn.execute(
             """
             UPDATE patients
             SET current_review_status = ?,
                 priority_rank = ?,
+                workflow_status = ?,
+                assigned_doctor_id = NULL,
+                queue_position_reason = ?,
+                queue_updated_at = ?,
                 needs_reassessment = 0,
                 updated_at = ?
             WHERE patient_id = ?
             """,
-            (PRIORITY_REVIEWED, PRIORITY_RANK[PRIORITY_REVIEWED], ts, patient_id),
+            (
+                PRIORITY_REVIEWED,
+                PRIORITY_RANK[PRIORITY_REVIEWED],
+                WORKFLOW_COMPLETED,
+                f"Marked REVIEW COMPLETED by {actor}.",
+                ts,
+                ts,
+                patient_id,
+            ),
         )
 
     log_event(
@@ -714,6 +824,8 @@ def delete_patient(
 
     ts = now_iso()
     with get_connection(db_path) as conn:
+        release_deleted_patient_doctors(conn, patient_id, ts)
+        conn.execute("DELETE FROM doctor_assignments WHERE patient_id = ?", (patient_id,))
         conn.execute("DELETE FROM vital_history WHERE patient_id = ?", (patient_id,))
         conn.execute("DELETE FROM patient_assessments WHERE patient_id = ?", (patient_id,))
         conn.execute("DELETE FROM patients WHERE patient_id = ?", (patient_id,))
@@ -744,11 +856,13 @@ def get_queue_patients(
     search_complaint: str = "",
     priority_filter: str = "All",
     status_filter: str = "All",
+    workflow_filter: str = "All",
     warning_filter: str = "All",
     sort_by: str = "Priority",
     db_path: Path | str | None = None,
 ) -> list[dict[str, Any]]:
     """Fetch live queue sorted and filtered directly from SQLite."""
+    init_db(db_path)
     clauses: list[str] = []
     params: list[Any] = []
 
@@ -765,6 +879,9 @@ def get_queue_patients(
     if status_filter and status_filter != "All":
         clauses.append("current_review_status = ?")
         params.append(status_filter)
+    if workflow_filter and workflow_filter != "All":
+        clauses.append("workflow_status = ?")
+        params.append(workflow_filter)
 
     where_sql = f"WHERE {' AND '.join(clauses)}" if clauses else ""
     order_sql = (
@@ -773,7 +890,10 @@ def get_queue_patients(
         else (
             "ORDER BY CASE WHEN current_review_status = 'EMERGENCY' THEN 0 ELSE 1 END ASC, arrival_time DESC, priority_rank ASC"
             if sort_by == "Arrival Time (Newest)"
-            else "ORDER BY CASE WHEN current_review_status = 'EMERGENCY' THEN 0 ELSE 1 END ASC, priority_rank ASC, arrival_time ASC"
+            else (
+                "ORDER BY CASE WHEN current_review_status = 'EMERGENCY' THEN 0 ELSE 1 END ASC, "
+                "priority_rank ASC, needs_reassessment DESC, review_required DESC, arrival_time ASC"
+            )
         )
     )
 
@@ -784,10 +904,31 @@ def get_queue_patients(
 
     patients = [_hydrate_patient(r) for r in rows]
 
+    # Realistic safe ordering within equal non-emergency tiers (never downgrades risk)
+    if sort_by == "Priority" and get_setting("realistic_queue_ordering", "true", db_path=db_path) == "true":
+        import hashlib
+
+        def _dynamic_key(p: dict[str, Any]):
+            if p["current_review_status"] == PRIORITY_EMERGENCY or p["is_emergency"]:
+                return (0, 0, p["arrival_time"], p["patient_id"])
+            if p["current_review_status"] == PRIORITY_REVIEWED:
+                return (5, 0, p["arrival_time"], p["patient_id"])
+            tier = int(p.get("priority_rank") or 4)
+            reassess_bucket = 0 if p.get("needs_reassessment") else 1
+            miss_bucket = 0 if p.get("review_required") else 1
+            if tier in {1, 2}:
+                return (tier, reassess_bucket, miss_bucket, p["arrival_time"])
+            tie_hash = int(hashlib.md5(p["patient_id"].encode("utf-8")).hexdigest()[:4], 16) % 7
+            return (tier, reassess_bucket, miss_bucket, tie_hash, p["arrival_time"])
+
+        patients.sort(key=_dynamic_key)
+
     if warning_filter == "With Warning Flags":
         patients = [p for p in patients if p["warning_flags"]]
     elif warning_filter == "Missing Info":
         patients = [p for p in patients if p["missing_information"]]
+    elif warning_filter == "Review Required":
+        patients = [p for p in patients if p["review_required"]]
     elif warning_filter == "Staff Overridden":
         patients = [p for p in patients if p["staff_override"]]
     elif warning_filter == "Needs Reassessment":
@@ -854,9 +995,25 @@ def get_dashboard_metrics(db_path: Path | str | None = None) -> dict[str, Any]:
     )
     with_warnings = sum(1 for p in patients if p["warning_flags"])
     missing_info_count = sum(1 for p in patients if p["missing_information"])
+    review_required_count = sum(
+        1 for p in patients
+        if p["review_required"] and p["current_review_status"] != PRIORITY_REVIEWED
+    )
+    under_review_count = sum(1 for p in patients if p.get("workflow_status") == WORKFLOW_UNDER_REVIEW)
+    paused_count = sum(1 for p in patients if p.get("workflow_status") == WORKFLOW_PAUSED)
+    waiting_count = sum(
+        1 for p in patients
+        if p.get("workflow_status") in {WORKFLOW_WAITING, WORKFLOW_REVIEW_REQUIRED, WORKFLOW_EMERGENCY, WORKFLOW_PAUSED}
+    )
     needs_reassessment = sum(1 for p in patients if p["needs_reassessment"])
     overridden = sum(1 for p in patients if p["staff_override"])
     ai_failed = sum(1 for p in patients if p["ai_status"] == "failed")
+    doc_stats = get_doctor_workload_summary(db_path=db_path)
+    threshold_str = get_setting("surge_threshold_per_hour", str(SURGE_THRESHOLD_PER_HOUR), db_path=db_path)
+    try:
+        surge_threshold = max(1, int(threshold_str))
+    except ValueError:
+        surge_threshold = SURGE_THRESHOLD_PER_HOUR
 
     # Calculate arrivals in the most recent 60-minute window ending at latest arrival or now
     arrivals_last_hour = 0
@@ -875,6 +1032,10 @@ def get_dashboard_metrics(db_path: Path | str | None = None) -> dict[str, Any]:
     return {
         "total_patients": total,
         "awaiting_review": awaiting_review,
+        "waiting_count": waiting_count,
+        "under_review": under_review_count,
+        "paused_count": paused_count,
+        "review_required_count": review_required_count,
         "emergency_count": emergency_count,
         "urgent_flagged": urgent_flags,
         "immediate_count": immediate_count,
@@ -885,10 +1046,63 @@ def get_dashboard_metrics(db_path: Path | str | None = None) -> dict[str, Any]:
         "queue_size": awaiting_review,
         "overridden": overridden,
         "ai_failed": ai_failed,
+        "available_doctors": doc_stats["available_doctors"],
+        "busy_doctors": doc_stats["busy_doctors"],
+        "total_doctors": doc_stats["total_doctors"],
+        "total_reviews_completed": doc_stats["total_reviews_completed"],
         "arrivals_in_hour": arrivals_last_hour,
-        "surge_threshold": SURGE_THRESHOLD_PER_HOUR,
-        "surge_active": arrivals_last_hour >= SURGE_THRESHOLD_PER_HOUR,
+        "surge_threshold": surge_threshold,
+        "surge_active": arrivals_last_hour >= surge_threshold,
     }
+
+
+def update_demo_patient(
+    patient_id: str,
+    updates: dict[str, Any],
+    actor: str = "Demo Staff",
+    db_path: Path | str | None = None,
+) -> dict[str, Any]:
+    """Edit an existing patient (typically demo) and re-evaluate rules cleanly."""
+    existing = get_patient(patient_id, db_path=db_path)
+    if not existing:
+        return {"ok": False, "errors": [f"Patient {patient_id} not found."]}
+    return reassess_patient(
+        patient_id=patient_id,
+        updates=updates,
+        actor=actor,
+        notes="Edited patient record from Demo Data Management.",
+        run_ai=False,
+        db_path=db_path,
+    )
+
+
+def clear_demo_only(actor: str = "Demo Staff", db_path: Path | str | None = None) -> int:
+    """Clear ONLY synthetic demo records (is_demo = 1), preserving non-demo patients and settings."""
+    init_db(db_path)
+    ts = now_iso()
+    with get_connection(db_path) as conn:
+        demo_ids = [
+            r["patient_id"]
+            for r in conn.execute("SELECT patient_id FROM patients WHERE is_demo = 1").fetchall()
+        ]
+        for pid in demo_ids:
+            release_deleted_patient_doctors(conn, pid, ts)
+            conn.execute("DELETE FROM doctor_assignments WHERE patient_id = ?", (pid,))
+            conn.execute("DELETE FROM vital_history WHERE patient_id = ?", (pid,))
+            conn.execute("DELETE FROM patient_assessments WHERE patient_id = ?", (pid,))
+            conn.execute("DELETE FROM patients WHERE patient_id = ?", (pid,))
+
+    log_event(
+        event_type=EVENT_DEMO_RESET,
+        actor=actor,
+        patient_id=None,
+        previous_value=f"{len(demo_ids)} demo patients",
+        new_value="0 demo patients",
+        reason="Cleared demo-only records; preserved non-demo patients and permanent settings.",
+        timestamp=ts,
+        db_path=db_path,
+    )
+    return len(demo_ids)
 
 
 def clear_all_data(
@@ -897,12 +1111,26 @@ def clear_all_data(
     clear_audit: bool = False,
     db_path: Path | str | None = None,
 ) -> int:
-    """Delete all patients, assessments, and vital history cleanly (no stale orphans)."""
+    """Delete all patients, assessments, vital history, and reset active doctor assignments."""
+    init_db(db_path)
+    ts = now_iso()
     with get_connection(db_path) as conn:
         count = conn.execute("SELECT COUNT(*) FROM patients").fetchone()[0]
+        conn.execute("DELETE FROM doctor_assignments")
         conn.execute("DELETE FROM vital_history")
         conn.execute("DELETE FROM patient_assessments")
         conn.execute("DELETE FROM patients")
+        conn.execute(
+            """
+            UPDATE doctors
+            SET availability_status = ?,
+                current_patient_id = NULL,
+                review_start_time = NULL,
+                review_completion_status = 'Idle',
+                updated_at = ?
+            """,
+            (DOCTOR_AVAILABLE, ts),
+        )
         if clear_audit:
             conn.execute("DELETE FROM audit_logs")
     log_event(
@@ -911,7 +1139,8 @@ def clear_all_data(
         patient_id=None,
         previous_value=f"{count} patients",
         new_value="0 patients",
-        reason="Reset/cleared all patient records, assessments, and vital history from SQLite.",
+        reason="Reset/cleared all patient records, assignments, assessments, and vital history from SQLite.",
+        timestamp=ts,
         db_path=db_path,
     )
     return int(count)

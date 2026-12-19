@@ -23,7 +23,7 @@ from utils.validators import validate_gemini_analysis_payload
 
 load_dotenv()
 
-SYSTEM_INSTRUCTION = """You are TriageFlow AI, an emergency intake documentation assistant supporting hospital triage staff.
+SYSTEM_INSTRUCTION = """You are CarePriority, an emergency intake documentation assistant supporting hospital triage staff.
 
 STRICT SAFETY RULES:
 1. NEVER provide a definitive diagnosis.

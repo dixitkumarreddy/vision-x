@@ -298,8 +298,8 @@ def test_emergency_registration_validation(temp_db: Path):
 
 def test_multiple_emergencies_always_on_top_without_gemini(temp_db: Path):
     load_demo_patients(db_path=temp_db)
-    e1 = register_emergency_patient("Emerg One", 55, "Cardiac arrest", "EMS arrival", db_path=temp_db)
-    e2 = register_emergency_patient("Emerg Two", None, "Severe bleeding", None, db_path=temp_db)
+    e1 = register_emergency_patient("Emerg One", 55, "Cardiac arrest", "EMS arrival", auto_allocate=False, db_path=temp_db)
+    e2 = register_emergency_patient("Emerg Two", None, "Severe bleeding", None, auto_allocate=False, db_path=temp_db)
     assert e1["ok"] and e2["ok"]
     id1, id2 = e1["patient"]["patient_id"], e2["patient"]["patient_id"]
     assert id1 != id2
@@ -536,4 +536,274 @@ def test_multiple_synthetic_datasets_append_and_replace(temp_db: Path):
     assert r3["cleared"] == r1["loaded"] + r2["loaded"]
     assert r3["loaded"] == DEMO_DATASETS["incomplete_stress"]["count"]
     assert get_dashboard_metrics(db_path=temp_db)["total_patients"] == r3["loaded"]
+
+
+def test_high_risk_missing_info_preserves_urgency_and_flags_review_required(temp_db: Path):
+    res = register_patient(
+        {"name_or_identifier": "High Risk Incomplete", "complaint": "Chest pain"},
+        run_ai=False,
+        db_path=temp_db,
+    )
+    assert res["ok"] is True
+    p = res["patient"]
+    # High urgency MUST be preserved even with missing vitals
+    assert p["current_review_priority"] == PRIORITY_IMMEDIATE
+    assert p["review_required"] is True
+    assert p["missing_explanation"] is not None
+    assert "High urgency preserved" in p["missing_explanation"]
+
+    # Completing missing vitals clears review_required on reassessment
+    re = reassess_patient(
+        p["patient_id"],
+        {
+            "age": 60,
+            "heart_rate": 115,
+            "blood_pressure": "155/95",
+            "spo2": 94,
+            "respiratory_rate": 22,
+            "temperature": 36.9,
+            "pain_severity": 8,
+            "symptom_onset": "30m ago",
+        },
+        run_ai=False,
+        db_path=temp_db,
+    )
+    assert re["ok"] is True
+    assert re["patient"]["review_required"] is False
+
+
+def test_four_doctor_workflow_concurrency_and_fifth_waits(temp_db: Path):
+    from config import DOCTOR_AVAILABLE, DOCTOR_BUSY, WORKFLOW_COMPLETED, WORKFLOW_UNDER_REVIEW
+    from doctor_service import (
+        assign_next_eligible_patient,
+        assign_patient_to_doctor,
+        auto_fill_available_doctors,
+        complete_doctor_review,
+        get_doctors,
+        release_doctor_assignment,
+    )
+
+    docs = get_doctors(db_path=temp_db)
+    assert len(docs) == 4
+    assert all(d["availability_status"] == DOCTOR_AVAILABLE for d in docs)
+
+    # Register 5 patients (1 emergency + 4 standard)
+    em = register_emergency_patient("Em 1", 55, "Cardiac arrest", auto_allocate=False, db_path=temp_db)
+    pids = [em["patient"]["patient_id"]]
+    for i in range(4):
+        r = register_patient(
+            {
+                "name_or_identifier": f"Pt {i}",
+                "age": 30 + i,
+                "complaint": "Mild sprain",
+                "heart_rate": 75,
+                "blood_pressure": "120/80",
+                "spo2": 99,
+                "respiratory_rate": 16,
+                "temperature": 36.7,
+            },
+            run_ai=False,
+            db_path=temp_db,
+        )
+        pids.append(r["patient"]["patient_id"])
+
+    # Auto-assign fills all 4 doctors simultaneously (emergency gets DR-01!)
+    filled = auto_fill_available_doctors(db_path=temp_db)
+    assert filled["assigned_count"] == 4
+    assert filled["assignments"][0] == ("DR-01", em["patient"]["patient_id"])
+
+    docs_busy = get_doctors(db_path=temp_db)
+    assert all(d["availability_status"] == DOCTOR_BUSY for d in docs_busy)
+
+    # Fifth patient must NOT be assigned while all 4 doctors are busy
+    blocked = assign_patient_to_doctor("DR-01", pids[4], db_path=temp_db)
+    assert blocked["ok"] is False
+
+    # Same patient cannot be assigned to another doctor simultaneously
+    dup_pat = assign_patient_to_doctor("DR-02", em["patient"]["patient_id"], db_path=temp_db)
+    assert dup_pat["ok"] is False
+
+    # Completing DR-01 review frees DR-01 and marks patient REVIEW COMPLETED
+    done = complete_doctor_review("DR-01", db_path=temp_db)
+    assert done["ok"] is True
+    assert get_patient(em["patient"]["patient_id"], db_path=temp_db)["workflow_status"] == WORKFLOW_COMPLETED
+
+    # Now the 5th patient can be assigned to DR-01
+    nxt = assign_next_eligible_patient("DR-01", db_path=temp_db)
+    assert nxt["ok"] is True and nxt["patient_id"] == pids[4]
+    assert get_patient(pids[4], db_path=temp_db)["workflow_status"] == WORKFLOW_UNDER_REVIEW
+
+    # Release DR-01 restores patient to WAITING and frees DR-01
+    rel = release_doctor_assignment("DR-01", reason="Shift handoff", db_path=temp_db)
+    assert rel["ok"] is True and get_patient(pids[4], db_path=temp_db)["assigned_doctor_id"] is None
+
+
+def test_demo_only_reset_preserves_manual_patients_and_settings(temp_db: Path):
+    from database import get_setting, set_setting
+    from doctor_service import assign_patient_to_doctor, get_doctors
+    from patient_service import clear_demo_only, update_demo_patient
+
+    set_setting("surge_threshold_per_hour", "35", db_path=temp_db)
+    load_demo_patients(db_path=temp_db)
+    manual = register_emergency_patient("Real Walk-In", 62, "Severe trauma", auto_allocate=False, db_path=temp_db)
+    manual_pid = manual["patient"]["patient_id"]
+
+    # Assign a demo patient to DR-01 and manual patient to DR-02
+    assert assign_patient_to_doctor("DR-01", "P-001", db_path=temp_db)["ok"]
+    assert assign_patient_to_doctor("DR-02", manual_pid, db_path=temp_db)["ok"]
+
+    # Edit a demo patient
+    upd = update_demo_patient("P-025", {"spo2": 87}, db_path=temp_db)
+    assert upd["ok"] and upd["patient"]["current_review_priority"] == PRIORITY_IMMEDIATE
+
+    # Demo-only clear must remove 40 demo patients, free DR-01, keep manual patient & DR-02 & setting!
+    cleared = clear_demo_only(db_path=temp_db)
+    assert cleared == 40
+    assert get_patient(manual_pid, db_path=temp_db) is not None
+    assert get_setting("surge_threshold_per_hour", db_path=temp_db) == "35"
+
+    docs = {d["doctor_id"]: d for d in get_doctors(db_path=temp_db)}
+    assert docs["DR-01"]["availability_status"] == "AVAILABLE"
+    assert docs["DR-02"]["current_patient_id"] == manual_pid
+
+
+def test_safe_emergency_reallocation_pause_resume_and_audit(temp_db: Path):
+    from config import (
+        EVENT_ASSESSMENT_PAUSED,
+        EVENT_ASSESSMENT_RESUMED,
+        EVENT_EMERGENCY_REALLOCATION,
+        WORKFLOW_PAUSED,
+        WORKFLOW_UNDER_REVIEW,
+    )
+    from doctor_service import (
+        assign_next_eligible_patient,
+        assign_patient_to_doctor,
+        complete_doctor_review,
+        get_doctors,
+        reallocate_doctor_for_emergency,
+    )
+
+    # Register 3 Immediate/critical + 1 stable Standard patient, assign all 4 doctors
+    crit_ids = []
+    for i in range(3):
+        r = register_patient(
+            {
+                "name_or_identifier": f"Crit {i}",
+                "age": 65,
+                "complaint": "Severe shortness of breath",
+                "heart_rate": 135,
+                "blood_pressure": "88/54",
+                "spo2": 87,
+                "respiratory_rate": 32,
+                "temperature": 37.2,
+            },
+            run_ai=False,
+            db_path=temp_db,
+        )
+        crit_ids.append(r["patient"]["patient_id"])
+    stable = register_patient(
+        {
+            "name_or_identifier": "Stable Routine",
+            "age": 28,
+            "complaint": "Minor wrist sprain",
+            "heart_rate": 72,
+            "blood_pressure": "118/76",
+            "spo2": 99,
+            "respiratory_rate": 15,
+            "temperature": 36.7,
+        },
+        run_ai=False,
+        db_path=temp_db,
+    )
+    stable_pid = stable["patient"]["patient_id"]
+
+    assert assign_patient_to_doctor("DR-01", crit_ids[0], db_path=temp_db)["ok"]
+    assert assign_patient_to_doctor("DR-02", crit_ids[1], db_path=temp_db)["ok"]
+    assert assign_patient_to_doctor("DR-03", crit_ids[2], db_path=temp_db)["ok"]
+    assert assign_patient_to_doctor("DR-04", stable_pid, db_path=temp_db)["ok"]
+
+    # New EMERGENCY arrives while all 4 doctors are busy -> MUST safely pause DR-04 (stable)
+    # and NEVER interrupt DR-01/DR-02/DR-03 (critical)!
+    em = register_emergency_patient("New Critical Em", 52, "Cardiac arrest", auto_allocate=True, db_path=temp_db)
+    assert em["ok"]
+    assert em["reallocation"]["action"] == "reallocated"
+    assert em["reallocation"]["doctor_id"] == "DR-04"
+    assert em["reallocation"]["paused_patient_id"] == stable_pid
+
+    # Verify interrupted stable patient retained data & is marked PAUSED
+    paused_pat = get_patient(stable_pid, db_path=temp_db)
+    assert paused_pat["workflow_status"] == WORKFLOW_PAUSED
+    assert paused_pat["assigned_doctor_id"] is None
+    assert paused_pat["paused_from_doctor_id"] == "DR-04"
+    assert paused_pat["spo2"] == 99
+
+    # Verify doctor DR-04 is now reviewing the EMERGENCY patient
+    dr4 = next(d for d in get_doctors(db_path=temp_db) if d["doctor_id"] == "DR-04")
+    assert dr4["current_patient_id"] == em["patient"]["patient_id"]
+
+    # Safety rule: manual reallocation against a critical patient (DR-01) MUST be rejected
+    em2 = register_emergency_patient("Second Em", 60, "Unresponsive", auto_allocate=False, db_path=temp_db)
+    blocked = reallocate_doctor_for_emergency("DR-01", em2["patient"]["patient_id"], db_path=temp_db)
+    assert blocked["ok"] is False and blocked["safety_code"] == "UNSAFE_CRITICAL"
+
+    # Completing DR-04 frees it -> next eligible picks up em2, then once free resumes PAUSED stable patient
+    assert complete_doctor_review("DR-04", db_path=temp_db)["ok"]
+    assert assign_next_eligible_patient("DR-04", db_path=temp_db)["patient_id"] == em2["patient"]["patient_id"]
+    assert complete_doctor_review("DR-04", db_path=temp_db)["ok"]
+    resumed = assign_next_eligible_patient("DR-04", db_path=temp_db)
+    assert resumed["ok"] and resumed["patient_id"] == stable_pid and resumed["resumed"] is True
+    assert get_patient(stable_pid, db_path=temp_db)["workflow_status"] == WORKFLOW_UNDER_REVIEW
+
+    # Verify full audit trail for pause, reallocation, and resume
+    assert len(get_audit_logs(patient_id=stable_pid, event_type=EVENT_ASSESSMENT_PAUSED, db_path=temp_db)) == 1
+    assert len(get_audit_logs(patient_id=em["patient"]["patient_id"], event_type=EVENT_EMERGENCY_REALLOCATION, db_path=temp_db)) == 1
+    assert len(get_audit_logs(patient_id=stable_pid, event_type=EVENT_ASSESSMENT_RESUMED, db_path=temp_db)) == 1
+
+
+def test_never_auto_interrupt_when_all_doctors_on_critical_or_uncertain(temp_db: Path):
+    from doctor_service import assign_patient_to_doctor
+
+    # 3 critical + 1 REVIEW REQUIRED (missing vitals = uncertain stability)
+    for i in range(3):
+        r = register_patient(
+            {
+                "name_or_identifier": f"Crit {i}",
+                "complaint": "Chest pain",
+                "heart_rate": 135,
+                "blood_pressure": "86/52",
+                "spo2": 88,
+                "respiratory_rate": 32,
+                "temperature": 37.0,
+            },
+            run_ai=False,
+            db_path=temp_db,
+        )
+        assign_patient_to_doctor(f"DR-0{i+1}", r["patient"]["patient_id"], db_path=temp_db)
+
+    uncertain = register_patient(
+        {"name_or_identifier": "Uncertain Case", "complaint": "Drowsy"},
+        run_ai=False,
+        db_path=temp_db,
+    )
+    assert uncertain["patient"]["review_required"] is True
+    assign_patient_to_doctor("DR-04", uncertain["patient"]["patient_id"], db_path=temp_db)
+
+    # New emergency MUST NOT auto-interrupt any doctor -> flagged needs_staff_review!
+    em = register_emergency_patient("Blocked Em", 45, "Severe bleeding", auto_allocate=True, db_path=temp_db)
+    assert em["ok"]
+    assert em["reallocation"]["action"] == "needs_staff_review"
+    assert get_patient(em["patient"]["patient_id"], db_path=temp_db)["needs_reassessment"] is True
+    assert get_patient(uncertain["patient"]["patient_id"], db_path=temp_db)["assigned_doctor_id"] == "DR-04"
+
+
+def test_carepriority_branding_and_deploy_toolbar_config():
+    from config import APP_FULL_TITLE, APP_NAME
+    from pathlib import Path
+
+    assert APP_NAME == "CarePriority"
+    assert "CarePriority" in APP_FULL_TITLE
+    toml_text = Path(".streamlit/config.toml").read_text(encoding="utf-8")
+    assert 'toolbarMode = "minimal"' in toml_text
+
+
 

@@ -1,4 +1,4 @@
-"""Display formatting and badge helpers for TriageFlow AI."""
+"""Display formatting and badge helpers for CarePriority."""
 
 from __future__ import annotations
 
@@ -16,13 +16,44 @@ from config import (
 )
 
 PRIORITY_STYLE = {
-    PRIORITY_EMERGENCY: {"bg": "#DC2626", "fg": "#FFFFFF", "border": "#991B1B", "short": "EMERGENCY"},
-    PRIORITY_IMMEDIATE: {"bg": "#FEE2E2", "fg": "#991B1B", "border": "#EF4444", "short": "IMMEDIATE"},
-    PRIORITY_URGENT: {"bg": "#FFEDD5", "fg": "#9A3412", "border": "#F97316", "short": "URGENT"},
-    PRIORITY_AWAITING_INFO: {"bg": "#FEF3C7", "fg": "#92400E", "border": "#F59E0B", "short": "AWAITING INFO"},
-    PRIORITY_STANDARD: {"bg": "#DBEAFE", "fg": "#1E40AF", "border": "#3B82F6", "short": "STANDARD"},
-    PRIORITY_REVIEWED: {"bg": "#DCFCE7", "fg": "#166534", "border": "#22C55E", "short": "REVIEWED"},
+    PRIORITY_EMERGENCY: {"bg": "#DC2626", "fg": "#FFFFFF", "border": "#B91C1C", "short": "EMERGENCY"},
+    PRIORITY_IMMEDIATE: {"bg": "#FEF2F2", "fg": "#991B1B", "border": "#FCA5A5", "short": "IMMEDIATE"},
+    PRIORITY_URGENT: {"bg": "#FFF7ED", "fg": "#9A3412", "border": "#FDBA74", "short": "URGENT"},
+    PRIORITY_AWAITING_INFO: {"bg": "#FFF1F2", "fg": "#9F1239", "border": "#FDA4AF", "short": "REVIEW REQUIRED"},
+    PRIORITY_STANDARD: {"bg": "#EFF6FF", "fg": "#1E40AF", "border": "#BFDBFE", "short": "STANDARD"},
+    PRIORITY_REVIEWED: {"bg": "#ECFDF5", "fg": "#065F46", "border": "#A7F3D0", "short": "REVIEWED"},
 }
+
+WORKFLOW_STYLE = {
+    "EMERGENCY": {"bg": "#DC2626", "fg": "#FFFFFF", "border": "#B91C1C"},
+    "UNDER REVIEW": {"bg": "#EEF2FF", "fg": "#3730A3", "border": "#C7D2FE"},
+    "PAUSED": {"bg": "#FFFBEB", "fg": "#92400E", "border": "#FDE68A"},
+    "REVIEW REQUIRED": {"bg": "#FFF1F2", "fg": "#9F1239", "border": "#FECDD3"},
+    "WAITING": {"bg": "#F1F5F9", "fg": "#334155", "border": "#CBD5E1"},
+    "REVIEW COMPLETED": {"bg": "#ECFDF5", "fg": "#065F46", "border": "#A7F3D0"},
+    "AVAILABLE": {"bg": "#ECFDF5", "fg": "#065F46", "border": "#A7F3D0"},
+    "BUSY": {"bg": "#FFF7ED", "fg": "#9A3412", "border": "#FED7AA"},
+}
+
+
+def status_pill_html(label: str | None) -> str:
+    text = (label or "WAITING").strip()
+    style = WORKFLOW_STYLE.get(text, {"bg": "#F1F5F9", "fg": "#334155", "border": "#CBD5E1"})
+    return (
+        f"<span style=\"display:inline-block;padding:3px 10px;border-radius:999px;"
+        f"font-size:0.74rem;font-weight:700;letter-spacing:0.03em;"
+        f"background:{style['bg']};color:{style['fg']};border:1px solid {style['border']};"
+        f"white-space:nowrap;\">{text}</span>"
+    )
+
+
+def ai_pill_html(text: str = "AI Advisory") -> str:
+    return (
+        "<span style=\"display:inline-block;padding:2px 8px;border-radius:999px;"
+        "font-size:0.71rem;font-weight:600;background:#EEF2F6;color:#334155;"
+        "border:1px solid #CBD5E1;white-space:nowrap;\">"
+        f"{text}</span>"
+    )
 
 
 def now_iso() -> str:

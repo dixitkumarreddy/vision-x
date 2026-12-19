@@ -1,4 +1,4 @@
-"""Centralized configuration for TriageFlow AI.
+"""Centralized configuration for CarePriority.
 
 All triage thresholds and review categories are explicitly documented
 simulated prototype policies for hackathon demonstration purposes only.
@@ -18,13 +18,14 @@ DATA_DIR.mkdir(parents=True, exist_ok=True)
 # Load environment variables from .env in the project root
 load_dotenv(BASE_DIR / ".env")
 
-APP_NAME = "TriageFlow AI"
-APP_SUBTITLE = "Emergency Triage Support Console"
-HACKATHON_CONTEXT = "EPOCH ZERO 8-Hour Hackathon · Healthcare 2.4 — Forty Patients, One Hour"
+APP_NAME = "CarePriority"
+APP_SUBTITLE = "Intelligent Emergency Patient Prioritization System"
+APP_FULL_TITLE = "CarePriority – Intelligent Emergency Patient Prioritization System"
+HACKATHON_CONTEXT = "EPOCH ZERO Hackathon · Healthcare 2.4 — Forty Patients, One Hour"
 DISCLAIMER_TEXT = (
-    "Prototype Notice: TriageFlow AI is a hackathon demonstration tool. "
-    "It uses simulated, configurable review rules and AI-assisted observations "
-    "to help staff prioritize review order. It does NOT diagnose patients, "
+    "Prototype Notice: CarePriority – Intelligent Emergency Patient Prioritization System "
+    "is a hackathon demonstration tool using simulated, configurable review rules and "
+    "AI-assisted observations to support staff prioritization. It does NOT diagnose patients, "
     "prescribe treatment, or replace clinical judgment."
 )
 
@@ -199,6 +200,63 @@ CORE_VITAL_FIELDS = [
     ("temperature", "Body Temperature"),
 ]
 
+# Unified operational workflow statuses (displayed across queue, dashboard & doctor console)
+WORKFLOW_EMERGENCY = "EMERGENCY"
+WORKFLOW_UNDER_REVIEW = "UNDER REVIEW"
+WORKFLOW_PAUSED = "PAUSED"
+WORKFLOW_REVIEW_REQUIRED = "REVIEW REQUIRED"
+WORKFLOW_WAITING = "WAITING"
+WORKFLOW_COMPLETED = "REVIEW COMPLETED"
+
+WORKFLOW_STATUSES = [
+    WORKFLOW_EMERGENCY,
+    WORKFLOW_UNDER_REVIEW,
+    WORKFLOW_PAUSED,
+    WORKFLOW_REVIEW_REQUIRED,
+    WORKFLOW_WAITING,
+    WORKFLOW_COMPLETED,
+]
+
+# Doctor availability statuses
+DOCTOR_AVAILABLE = "AVAILABLE"
+DOCTOR_BUSY = "BUSY"
+
+# Default seeded four-doctor roster
+DEFAULT_DOCTORS = [
+    {
+        "doctor_id": "DR-01",
+        "name": "Dr. Ananya Rao",
+        "specialty": "Emergency Medicine",
+        "availability_status": DOCTOR_AVAILABLE,
+    },
+    {
+        "doctor_id": "DR-02",
+        "name": "Dr. Vikram Mehta",
+        "specialty": "Trauma & Critical Care",
+        "availability_status": DOCTOR_AVAILABLE,
+    },
+    {
+        "doctor_id": "DR-03",
+        "name": "Dr. Priya Nair",
+        "specialty": "Internal Medicine",
+        "availability_status": DOCTOR_AVAILABLE,
+    },
+    {
+        "doctor_id": "DR-04",
+        "name": "Dr. Arjun Sharma",
+        "specialty": "Pediatric & Acute Care",
+        "availability_status": DOCTOR_AVAILABLE,
+    },
+]
+
+# Important intake fields checked for meaningful triage assessment
+IMPORTANT_CONTEXT_FIELDS = [
+    ("symptom_onset", "Symptom Onset"),
+    ("allergies", "Allergies"),
+    ("medications", "Current Medications"),
+    ("medical_history", "Medical History"),
+]
+
 # Audit event types
 EVENT_REGISTERED = "PATIENT_REGISTERED"
 EVENT_EMERGENCY_REGISTERED = "EMERGENCY_REGISTERED"
@@ -210,6 +268,13 @@ EVENT_STATUS_CHANGED = "REVIEW_STATUS_CHANGED"
 EVENT_STAFF_OVERRIDE = "STAFF_OVERRIDE"
 EVENT_MARKED_REVIEWED = "MARKED_REVIEWED"
 EVENT_PATIENT_DELETED = "PATIENT_DELETED"
+EVENT_DOCTOR_ASSIGNED = "DOCTOR_ASSIGNED"
+EVENT_DOCTOR_RELEASED = "DOCTOR_RELEASED"
+EVENT_ASSESSMENT_PAUSED = "ASSESSMENT_PAUSED"
+EVENT_ASSESSMENT_RESUMED = "ASSESSMENT_RESUMED"
+EVENT_EMERGENCY_REALLOCATION = "EMERGENCY_REALLOCATION"
+EVENT_REVIEW_COMPLETED = "REVIEW_COMPLETED"
 EVENT_DEMO_LOADED = "DEMO_DATA_LOADED"
 EVENT_DEMO_CLEARED = "DEMO_DATA_CLEARED"
 EVENT_DEMO_RESET = "DEMO_SCENARIO_RESET"
+EVENT_SETTINGS_UPDATED = "SETTINGS_UPDATED"

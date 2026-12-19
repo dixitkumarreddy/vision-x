@@ -1,4 +1,4 @@
-"""Deterministic, staff-configurable triage rule engine for TriageFlow AI.
+"""Deterministic, staff-configurable triage rule engine for CarePriority.
 
 IMPORTANT:
 This engine is strictly separated from Gemini AI.
@@ -14,6 +14,7 @@ from typing import Any
 from config import (
     CORE_VITAL_FIELDS,
     IMMEDIATE_KEYWORDS,
+    IMPORTANT_CONTEXT_FIELDS,
     PRIORITY_AWAITING_INFO,
     PRIORITY_EMERGENCY,
     PRIORITY_IMMEDIATE,
@@ -23,25 +24,56 @@ from config import (
     PRIORITY_URGENT,
     URGENT_KEYWORDS,
     VITAL_THRESHOLDS,
+    WORKFLOW_COMPLETED,
+    WORKFLOW_EMERGENCY,
+    WORKFLOW_REVIEW_REQUIRED,
+    WORKFLOW_UNDER_REVIEW,
+    WORKFLOW_WAITING,
 )
 from utils.validators import parse_blood_pressure
 
 
-def _check_missing_information(patient: dict[str, Any]) -> list[str]:
-    missing: list[str] = []
+def _check_missing_information(patient: dict[str, Any]) -> tuple[list[str], list[str], list[str]]:
+    """Return (all_missing, critical_missing, context_missing)."""
+    critical_missing: list[str] = []
+    context_missing: list[str] = []
+
     if not (patient.get("complaint") or "").strip():
-        missing.append("Primary Complaint")
+        critical_missing.append("Primary Complaint")
     if patient.get("age") is None:
-        missing.append("Age")
+        critical_missing.append("Age")
     for field_key, label in CORE_VITAL_FIELDS:
         val = patient.get(field_key)
         if val is None or (isinstance(val, str) and not val.strip()):
-            missing.append(label)
+            critical_missing.append(label)
+
     if patient.get("pain_severity") is None:
-        missing.append("Pain Severity")
-    if not (patient.get("symptom_onset") or "").strip():
-        missing.append("Symptom Onset")
-    return missing
+        context_missing.append("Pain Severity")
+    for field_key, label in IMPORTANT_CONTEXT_FIELDS:
+        val = patient.get(field_key)
+        if val is None or (isinstance(val, str) and not val.strip()):
+            context_missing.append(label)
+
+    return critical_missing + context_missing, critical_missing, context_missing
+
+
+def build_missing_explanation(critical_missing: list[str], context_missing: list[str], high_risk: bool = False) -> str | None:
+    """Create a concise, staff-friendly explanation of missing fields without normalizing them."""
+    if not critical_missing and not context_missing:
+        return None
+    parts: list[str] = []
+    if critical_missing:
+        shown = ", ".join(critical_missing[:4])
+        extra = f" (+{len(critical_missing) - 4} more)" if len(critical_missing) > 4 else ""
+        parts.append(f"Missing critical intake data: {shown}{extra}.")
+    if context_missing and len(critical_missing) < 3:
+        shown_ctx = ", ".join(context_missing[:3])
+        parts.append(f"Missing context: {shown_ctx}.")
+    if high_risk:
+        parts.append("High urgency preserved based on available risk indicators; staff verification required.")
+    elif critical_missing:
+        parts.append("Never assumed normal — flagged REVIEW REQUIRED until verified by staff.")
+    return " ".join(parts)
 
 
 def evaluate_patient_rules(patient: dict[str, Any]) -> dict[str, Any]:
@@ -61,7 +93,7 @@ def evaluate_patient_rules(patient: dict[str, Any]) -> dict[str, Any]:
     immediate_reasons: list[str] = []
     urgent_reasons: list[str] = []
 
-    missing_info = _check_missing_information(patient)
+    missing_info, critical_missing, context_missing = _check_missing_information(patient)
 
     # 1. Check vital sign thresholds (missing values are NEVER treated as normal)
     spo2 = patient.get("spo2")
@@ -164,26 +196,34 @@ def evaluate_patient_rules(patient: dict[str, Any]) -> dict[str, Any]:
                     warning_flags.append(msg)
                 break
 
-    # 3. Missing core vitals check
+    # 3. Missing core vitals & REVIEW REQUIRED check (missing != normal)
     core_missing = [
         label for field_key, label in CORE_VITAL_FIELDS if patient.get(field_key) is None
         or (isinstance(patient.get(field_key), str) and not patient.get(field_key).strip())
     ]
     has_core_vitals = len(core_missing) == 0
+    no_complaint = not (patient.get("complaint") or "").strip()
+    high_risk = bool(immediate_reasons or urgent_reasons)
 
-    # 4. Determine rule-based review category
+    # Flag REVIEW REQUIRED whenever critical intake info is missing (even if high urgency is preserved!)
+    review_required = bool(len(core_missing) >= 2 or no_complaint or (patient.get("age") is None and core_missing))
+    missing_explanation = build_missing_explanation(critical_missing, context_missing, high_risk=high_risk)
+
+    # 4. Determine rule-based review category (never downgrades high-risk incomplete cases!)
     if immediate_reasons:
         priority = PRIORITY_IMMEDIATE
         explanation = "Rule-based immediate review triggered: " + "; ".join(immediate_reasons)
+        if review_required:
+            explanation += f" Also flagged REVIEW REQUIRED ({len(core_missing)} core vital(s) unrecorded)."
     elif urgent_reasons:
         priority = PRIORITY_URGENT
         explanation = "Rule-based urgent review triggered: " + "; ".join(urgent_reasons)
-    elif len(core_missing) >= 2 or not (patient.get("complaint") or "").strip():
+        if review_required:
+            explanation += f" Also flagged REVIEW REQUIRED ({len(core_missing)} core vital(s) unrecorded)."
+    elif review_required:
         priority = PRIORITY_AWAITING_INFO
-        explanation = (
-            "Key intake information is missing ("
-            + ", ".join(core_missing if core_missing else ["Primary Complaint"])
-            + "). Missing data is NOT treated as normal; staff verification is required."
+        explanation = missing_explanation or (
+            "Key intake information is missing. Missing data is NOT treated as normal; staff verification is required."
         )
     else:
         priority = PRIORITY_STANDARD
@@ -198,14 +238,44 @@ def evaluate_patient_rules(patient: dict[str, Any]) -> dict[str, Any]:
                 "Clinical confirmation by staff is still required."
             )
 
+    if review_required and priority not in {PRIORITY_IMMEDIATE, PRIORITY_URGENT}:
+        queue_reason = "Flagged REVIEW REQUIRED due to missing critical intake fields — kept ahead of fully-documented routine cases."
+    elif immediate_reasons:
+        queue_reason = "Elevated to top non-emergency tier: " + immediate_reasons[0]
+    elif urgent_reasons:
+        queue_reason = "Prioritized for urgent review: " + urgent_reasons[0]
+    else:
+        queue_reason = "Ordered by arrival time within standard waiting tier."
+
     return {
         "rule_priority": priority,
         "priority_rank": PRIORITY_RANK.get(priority, 4),
         "warning_flags": warning_flags,
         "missing_information": missing_info,
+        "review_required": review_required,
+        "missing_explanation": missing_explanation,
+        "queue_position_reason": queue_reason,
         "explanation": explanation,
         "has_core_vitals": has_core_vitals,
     }
+
+
+def derive_workflow_status(
+    current_status: str,
+    is_emergency: bool = False,
+    assigned_doctor_id: str | None = None,
+    review_required: bool = False,
+) -> str:
+    """Map underlying priority/assignment state to one of the 5 operational statuses."""
+    if current_status == PRIORITY_REVIEWED:
+        return WORKFLOW_COMPLETED
+    if assigned_doctor_id:
+        return WORKFLOW_UNDER_REVIEW
+    if is_emergency or current_status == PRIORITY_EMERGENCY:
+        return WORKFLOW_EMERGENCY
+    if review_required or current_status == PRIORITY_AWAITING_INFO:
+        return WORKFLOW_REVIEW_REQUIRED
+    return WORKFLOW_WAITING
 
 
 def resolve_effective_priority(

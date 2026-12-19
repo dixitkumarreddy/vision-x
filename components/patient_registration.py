@@ -19,9 +19,10 @@ def render_patient_registration(navigate) -> None:
     )
 
     if not is_gemini_configured():
-        st.warning(
-            "GEMINI_API_KEY is not detected. Patients will still be saved and prioritized "
-            "using the deterministic triage rules, with AI analysis marked unavailable."
+        st.markdown(
+            "<div class='tf-subtle-note'>Advisory AI service is currently offline. "
+            "Patients are still saved and prioritized using configured triage rules.</div>",
+            unsafe_allow_html=True,
         )
 
     with st.form("patient_registration_form", clear_on_submit=False):
@@ -144,13 +145,24 @@ def render_patient_registration(navigate) -> None:
             if patient["warning_flags"]:
                 st.markdown("**Warning Flags:** " + " · ".join(patient["warning_flags"]))
             if patient["missing_information"]:
-                st.warning("Missing Information (NOT treated as normal): " + ", ".join(patient["missing_information"]))
+                st.markdown(
+                    "<div class='tf-subtle-note'><strong>Missing Information (never treated as normal — REVIEW REQUIRED if critical):</strong> "
+                    + ", ".join(patient["missing_information"])
+                    + "</div>",
+                    unsafe_allow_html=True,
+                )
 
             if ai_res:
                 if ai_res["ok"] and ai_res["analysis"]:
                     analysis = ai_res["analysis"]
-                    st.markdown("#### Gemini AI-Assisted Observations (Non-Diagnostic)")
-                    st.write(analysis.get("complaint_summary") or "—")
+                    st.markdown(
+                        f"<div class='tf-ai-inline'>"
+                        f"<div style='font-size:0.78rem;color:#64748B;font-weight:600;margin-bottom:4px;'>"
+                        f"AI-ASSISTED OBSERVATIONS · Advisory only, non-diagnostic</div>"
+                        f"<div style='color:#0F172A;'>{analysis.get('complaint_summary') or '—'}</div>"
+                        f"</div>",
+                        unsafe_allow_html=True,
+                    )
                     if analysis.get("potential_warning_signs"):
                         st.markdown("**Potential warning signs:** " + "; ".join(analysis["potential_warning_signs"]))
                     if analysis.get("contradictory_information"):
@@ -158,9 +170,10 @@ def render_patient_registration(navigate) -> None:
                     st.caption(f"Explanation: {analysis.get('review_explanation', '')}")
                     st.caption(f"Uncertainty: {analysis.get('uncertainty', '')}")
                 else:
-                    st.error(
-                        f"AI analysis unavailable ({ai_res.get('error')}). "
-                        "Patient record is saved intact and prioritized using configured triage rules."
+                    st.markdown(
+                        f"<div class='tf-subtle-note'>Advisory AI notes unavailable ({ai_res.get('error')}). "
+                        "Patient record is saved intact and prioritized using configured triage rules.</div>",
+                        unsafe_allow_html=True,
                     )
 
             btn_a, btn_b, _ = st.columns([1.4, 1.4, 3])

@@ -145,11 +145,15 @@ def render_reassessment(navigate) -> None:
         ai_res = result.get("ai_result")
         if ai_res:
             if ai_res["ok"] and ai_res["analysis"]:
-                st.info(f"**Gemini Reassessment Summary:** {ai_res['analysis'].get('complaint_summary', '')}")
+                st.markdown(
+                    f"<div class='tf-ai-inline'><strong>Advisory AI summary:</strong> {ai_res['analysis'].get('complaint_summary', '')}</div>",
+                    unsafe_allow_html=True,
+                )
             else:
-                st.warning(
-                    f"AI analysis unavailable ({ai_res.get('error')}). "
-                    "Reassessment and rule-based queue updates were saved safely."
+                st.markdown(
+                    f"<div class='tf-subtle-note'>Advisory AI notes unavailable ({ai_res.get('error')}). "
+                    "Reassessment and rule-based queue updates were saved safely.</div>",
+                    unsafe_allow_html=True,
                 )
 
         c_a, c_b, _ = st.columns([1.4, 1.4, 3])

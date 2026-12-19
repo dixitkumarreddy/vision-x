@@ -1,9 +1,9 @@
-# TriageFlow AI
+# CarePriority – Intelligent Emergency Patient Prioritization System
 
 **AI-Assisted Emergency Triage Support Prototype**  
 Built for the **EPOCH ZERO 8-Hour Hackathon** (MIC Club, SNIST) — **Healthcare 2.4: Forty Patients, One Hour**.
 
-> **Safety Disclaimer:** TriageFlow AI is a **hackathon prototype** using simulated, configurable workflow rules and AI-assisted intake observations. It does **NOT** diagnose patients, prescribe medication, recommend treatment independently, or replace clinical judgment.
+> **Safety Disclaimer:** CarePriority – Intelligent Emergency Patient Prioritization System is a **hackathon prototype** using simulated, configurable workflow rules and AI-assisted intake observations. It does **NOT** diagnose patients, prescribe medication, recommend treatment independently, or replace clinical judgment.
 
 ---
 
